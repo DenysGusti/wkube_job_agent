@@ -192,16 +192,36 @@ func startReverseTunnel(localSocket string) error {
 	return nil
 }
 
-func StartTunnelWithRestart(ctx context.Context, localSocket string, errCh chan<- error) {
-	const (
-		retryDelay        = 5 * time.Second
-		gracePeriod       = 30 * time.Second
-		maxConsecutiveErr = 5
-	)
+const (
+	tunnelRetryDelay        = 5 * time.Second
+	tunnelGracePeriod       = 30 * time.Second
+	tunnelMaxConsecutiveErr = 5
+	// A tunnel that stayed up this long was working, so its exit starts a new failure streak.
+	tunnelHealthyRun = time.Minute
+)
 
+// tunnelFailures counts consecutive tunnel failures. ssh -N never exits cleanly, so the streak
+// is reset by how long the last tunnel ran, not by its exit status.
+type tunnelFailures struct {
+	count   int
+	firstAt time.Time
+}
+
+// record notes a tunnel that started at startedAt and failed at now, and reports whether to give up.
+func (f *tunnelFailures) record(startedAt, now time.Time) bool {
+	if now.Sub(startedAt) >= tunnelHealthyRun {
+		f.count = 0
+	}
+	f.count++
+	if f.count == 1 {
+		f.firstAt = now
+	}
+	return now.Sub(f.firstAt) > tunnelGracePeriod || f.count >= tunnelMaxConsecutiveErr
+}
+
+func StartTunnelWithRestart(ctx context.Context, localSocket string, errCh chan<- error) {
 	go func() {
-		consecutiveFails := 0
-		var firstFailAt time.Time
+		var failures tunnelFailures
 
 		for {
 			select {
@@ -209,28 +229,20 @@ func StartTunnelWithRestart(ctx context.Context, localSocket string, errCh chan<
 				fmt.Fprintln(MultiLogWriter, "Tunnel goroutine exiting due to context cancellation")
 				return
 			default:
+				startedAt := time.Now()
 				err := startReverseTunnel(localSocket)
-				if err != nil {
-					fmt.Fprintf(MultiLogWriter, "Tunnel process exited with error: %v\n", err)
-					consecutiveFails++
+				if err == nil {
+					err = fmt.Errorf("ssh exited")
+				}
+				fmt.Fprintf(MultiLogWriter, "Tunnel process exited with error: %v\n", err)
 
-					if consecutiveFails == 1 {
-						firstFailAt = time.Now()
-					}
-
-					// Check if grace period or max retries exceeded
-					if time.Since(firstFailAt) > gracePeriod || consecutiveFails >= maxConsecutiveErr {
-						errCh <- fmt.Errorf("tunnel failed %d times over %s — giving up", consecutiveFails, time.Since(firstFailAt))
-						return
-					}
-
-					fmt.Fprintf(MultiLogWriter, "Retrying tunnel in %s (%d/%d)\n", retryDelay, consecutiveFails, maxConsecutiveErr)
-					time.Sleep(retryDelay)
-					continue
+				if failures.record(startedAt, time.Now()) {
+					errCh <- fmt.Errorf("tunnel failed %d times over %s — giving up", failures.count, time.Since(failures.firstAt))
+					return
 				}
 
-				// Reset on success
-				consecutiveFails = 0
+				fmt.Fprintf(MultiLogWriter, "Retrying tunnel in %s (%d/%d)\n", tunnelRetryDelay, failures.count, tunnelMaxConsecutiveErr)
+				time.Sleep(tunnelRetryDelay)
 			}
 		}
 	}()

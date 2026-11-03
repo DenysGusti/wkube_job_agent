@@ -166,3 +166,46 @@ func TestKnownHostsEntryOnDefaultPort(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestTunnelFailuresGiveUpOnAQuickStreak(t *testing.T) {
+	var failures tunnelFailures
+	now := time.Now()
+
+	for i := 1; i < tunnelMaxConsecutiveErr; i++ {
+		if failures.record(now, now.Add(time.Second)) {
+			t.Fatalf("gave up after %d quick failures", i)
+		}
+		now = now.Add(tunnelRetryDelay)
+	}
+	if !failures.record(now, now.Add(time.Second)) {
+		t.Fatal("kept retrying after the maximum quick failures")
+	}
+}
+
+func TestTunnelFailuresResetAfterAWorkingTunnel(t *testing.T) {
+	var failures tunnelFailures
+	start := time.Now()
+
+	// A blip, a reconnect that runs for hours, then another drop: both are first failures.
+	if failures.record(start, start.Add(time.Second)) {
+		t.Fatal("gave up on the first failure")
+	}
+	reconnected := start.Add(tunnelRetryDelay)
+	if failures.record(reconnected, reconnected.Add(4*time.Hour)) {
+		t.Fatal("a drop after hours of working tunnel ended the job")
+	}
+	if failures.count != 1 {
+		t.Fatalf("streak not reset: count=%d", failures.count)
+	}
+}
+
+func TestTunnelFailuresGiveUpAfterTheGracePeriod(t *testing.T) {
+	var failures tunnelFailures
+	start := time.Now()
+
+	failures.record(start, start.Add(time.Second))
+	later := start.Add(tunnelGracePeriod + 2*time.Second)
+	if !failures.record(later.Add(-time.Second), later) {
+		t.Fatal("kept retrying past the grace period")
+	}
+}
