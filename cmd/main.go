@@ -211,6 +211,8 @@ func cmdRun(command string) {
 	if socketAddress := os.Getenv("interactive_socket"); socketAddress != "" {
 		tunnelErrCh := make(chan error, 1)
 		services.StartTunnelWithRestart(ctx, socketAddress, tunnelErrCh)
+		// Sleep and wake: stop the app when nobody has used it for IDLE_TIMEOUT_MINUTES.
+		services.StartIdleShutdown(ctx, socketAddress, cancel)
 
 		go func() {
 			select {
