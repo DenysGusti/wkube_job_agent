@@ -379,3 +379,24 @@ func RegisterValidationWithFilename(payload *RegisterValidationPayload) (bool, e
 	return result, nil
 }
 
+
+// GCIDFromAccessToken reads the server's GC ID (claim "xet_gc_id") from an access token's
+// payload. The value is only compared for equality, so the signature isn't checked.
+// Returns "" when the token has no such claim (GC ID not set on the server).
+func GCIDFromAccessToken(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		GCID string `json:"xet_gc_id"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	return claims.GCID
+}

@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 const HfXetHelperScript = `import sys
@@ -119,17 +122,27 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
     refresh_headers = {"Authorization": f"Bearer {current_token}"}
 
     session = hf_xet.XetSession()
-    with session.new_upload_commit(
-        endpoint=endpoint,
-        token=current_token,
-        token_expiry_unix_secs=current_expiry,
-        token_refresh_url=refresh_url,
-        token_refresh_headers=refresh_headers,
-    ) as commit:
-        handles = []
-        for f in files_list:
-            h = commit.start_upload_file(f["local_path"])
-            handles.append((f, h))
+    try:
+        with session.new_upload_commit(
+            endpoint=endpoint,
+            token=current_token,
+            token_expiry_unix_secs=current_expiry,
+            token_refresh_url=refresh_url,
+            token_refresh_headers=refresh_headers,
+        ) as commit:
+            handles = []
+            for f in files_list:
+                h = commit.start_upload_file(f["local_path"])
+                handles.append((f, h))
+    except Exception as e:
+        text = str(e)
+        if "400" in text and "/shards" in text:
+            # The server rejected the upload's shard. Usually the node's Xet cache references
+            # data that was cleaned up on the server; see HF_XET_CACHE in the job logs.
+            print(f"SHARD_REJECTED: {text}", file=sys.stderr)
+            print("SHARD_REJECTED: clear this node's Xet cache (HF_XET_CACHE folder), then rerun the job.", file=sys.stderr)
+            sys.exit(1)
+        raise
         
     registration_items = []
     for f, h in handles:
@@ -251,22 +264,12 @@ func RunHelperCommand(ctx context.Context, args []string) error {
 	scriptPath := filepath.Join(destDir, "hf_xet_helper.py")
 	fullArgs := append([]string{scriptPath}, args...)
 
-	hfHome := "/mnt/tmp/hf_cache"
-	if destDir == "/agent" {
-		hfHome = "/agent/hf_cache"
-	}
-	if err := os.MkdirAll(hfHome, 0755); err != nil {
-		fmt.Fprintf(MultiLogWriter, "Warning: failed to create HF_HOME: %v\n", err)
-	}
+	helperEnv := xetHelperEnv(destDir)
 
 	cmd := exec.CommandContext(ctx, pythonBin, fullArgs...)
 	cmd.Stdout = MultiLogWriter
 	cmd.Stderr = MultiLogWriter
-	cmd.Env = append(os.Environ(),
-		"HF_HOME="+hfHome,
-		// "RUST_LOG=debug",
-		// "HF_XET_LOG_DEST=stderr",
-	)
+	cmd.Env = append(os.Environ(), helperEnv...)
 
 	return cmd.Run()
 }
@@ -289,6 +292,59 @@ func RunHelperCommandWithStdin(ctx context.Context, args []string, stdinData str
 	scriptPath := filepath.Join(destDir, "hf_xet_helper.py")
 	fullArgs := append([]string{scriptPath}, args...)
 
+	helperEnv := xetHelperEnv(destDir)
+
+	cmd := exec.CommandContext(ctx, pythonBin, fullArgs...)
+	cmd.Stdout = MultiLogWriter
+	cmd.Stderr = MultiLogWriter
+	cmd.Stdin = strings.NewReader(stdinData)
+	cmd.Env = append(os.Environ(), helperEnv...)
+
+	return cmd.Run()
+}
+
+
+// staleXetCacheAge is how long an unused xet-<gc_id> cache folder is kept before it's deleted.
+const staleXetCacheAge = 24 * time.Hour
+
+var (
+	xetCacheCleanupOnce sync.Once
+	safeGCID            = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+)
+
+// xetCacheFolderName returns the Xet cache folder name for a GC ID. Pods on a node share the
+// cache, so instead of deleting it when the server's GC ID changes, each ID gets its own folder:
+// a new ID means a new, empty cache.
+func xetCacheFolderName(gcID string) string {
+	if gcID == "" || !safeGCID.MatchString(gcID) {
+		return "xet-default"
+	}
+	return "xet-" + gcID
+}
+
+// cleanupStaleXetCaches deletes xet-* folders other than `keep` that haven't been used for a day.
+func cleanupStaleXetCaches(hfHome, keep string, now time.Time) {
+	entries, err := os.ReadDir(hfHome)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "xet-") || e.Name() == keep {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || now.Sub(info.ModTime()) < staleXetCacheAge {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(hfHome, e.Name())); err != nil {
+			fmt.Fprintf(MultiLogWriter, "Warning: failed to remove old Xet cache %s: %v\n", e.Name(), err)
+		}
+	}
+}
+
+// xetHelperEnv returns HF_HOME and HF_XET_CACHE for the helper. HF_XET_CACHE is
+// <HF_HOME>/xet-<gc_id>, where the GC ID comes from the current access token.
+func xetHelperEnv(destDir string) []string {
 	hfHome := "/mnt/tmp/hf_cache"
 	if destDir == "/agent" {
 		hfHome = "/agent/hf_cache"
@@ -297,15 +353,27 @@ func RunHelperCommandWithStdin(ctx context.Context, args []string, stdinData str
 		fmt.Fprintf(MultiLogWriter, "Warning: failed to create HF_HOME: %v\n", err)
 	}
 
-	cmd := exec.CommandContext(ctx, pythonBin, fullArgs...)
-	cmd.Stdout = MultiLogWriter
-	cmd.Stderr = MultiLogWriter
-	cmd.Stdin = strings.NewReader(stdinData)
-	cmd.Env = append(os.Environ(),
-		"HF_HOME="+hfHome,
+	gcID := ""
+	if token, _, err := GetAccessToken(); err == nil {
+		gcID = GCIDFromAccessToken(token)
+	} else {
+		fmt.Fprintf(MultiLogWriter, "Warning: could not get access token for the GC ID: %v\n", err)
+	}
+	folder := xetCacheFolderName(gcID)
+	xetCache := filepath.Join(hfHome, folder)
+	if err := os.MkdirAll(xetCache, 0755); err != nil {
+		fmt.Fprintf(MultiLogWriter, "Warning: failed to create HF_XET_CACHE: %v\n", err)
+	}
+	// Mark the folder as in use, so other pods' cleanup keeps it.
+	now := time.Now()
+	_ = os.Chtimes(xetCache, now, now)
+
+	xetCacheCleanupOnce.Do(func() { cleanupStaleXetCaches(hfHome, folder, now) })
+
+	return []string{
+		"HF_HOME=" + hfHome,
+		"HF_XET_CACHE=" + xetCache,
 		// "RUST_LOG=debug",
 		// "HF_XET_LOG_DEST=stderr",
-	)
-
-	return cmd.Run()
+	}
 }
