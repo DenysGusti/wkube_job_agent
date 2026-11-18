@@ -41,10 +41,48 @@ func isMountPoint(path string) bool {
 	return statDev != parentDev
 }
 
+// scopedMountReady reports whether an interactive job's mounts work. In scoped mode /mnt/wdrv
+// holds only the job's folder (WDRV_FOLDER, possibly read-only), its own heartbeat marker and
+// hf-mount's special files, each mounted on its own, so /mnt/wdrv is not a mountpoint and
+// can't be written to.
+func scopedMountReady() bool {
+	marker := filepath.Join("/mnt/wdrv", ".wagt_alive", os.Getenv("JOB_GID"))
+	if _, err := os.ReadFile(marker); err != nil {
+		return false
+	}
+	if folder := os.Getenv("WDRV_FOLDER"); folder != "" {
+		path := filepath.Join("/mnt/wdrv", folder)
+		if !isMountPoint(path) {
+			return false
+		}
+		if _, err := os.ReadDir(path); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func waitForMount(ctx context.Context) error {
 	// If the mountpoint directory doesn't exist, it wasn't configured for this pod.
 	if _, err := os.Stat("/mnt/wdrv"); os.IsNotExist(err) {
 		return nil
+	}
+
+	if services.ScopedMount() {
+		fmt.Fprintln(services.MultiLogWriter, "Waiting for this interactive job's folder on /mnt/wdrv to become ready...")
+		for i := 1; i <= 180; i++ {
+			if scopedMountReady() {
+				fmt.Fprintf(services.MultiLogWriter, "Folder on /mnt/wdrv is ready (attempt %d/180)\n", i)
+				return nil
+			}
+			fmt.Fprintf(services.MultiLogWriter, "  attempt %d/180: folder on /mnt/wdrv not readable yet, sleeping 5s...\n", i)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
+		}
+		return fmt.Errorf("FATAL: the folder on /mnt/wdrv did not become readable within 900s (15 minutes)")
 	}
 
 	jobID := os.Getenv("JOB_ID")

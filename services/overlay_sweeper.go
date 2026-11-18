@@ -28,6 +28,13 @@ const (
 	overlayHeartbeatDirName = ".wagt_alive"
 )
 
+// ScopedMount reports an interactive job whose /mnt/wdrv holds only its folder, its own marker
+// (read-write, on top of a read-only .wagt_alive) and hf-mount's special files. Set by the
+// scheduler.
+func ScopedMount() bool {
+	return strings.EqualFold(os.Getenv("WAGT_SCOPED_MOUNT"), "true")
+}
+
 type overlaySweepConfig struct {
 	HeartbeatStale time.Duration // a marker older than this means its job is gone
 	DryRun         bool          // log what would be deleted without deleting
@@ -125,6 +132,11 @@ func StopOverlayHeartbeat() {
 
 	jobGid := os.Getenv("JOB_GID")
 	if jobGid == "" {
+		return
+	}
+	if ScopedMount() {
+		// The marker is a file mounted into the container and can't be removed from inside it.
+		// Unrefreshed, it turns stale and other jobs' sweeps treat this job as gone.
 		return
 	}
 	marker := filepath.Join(wdrvRoot, overlayHeartbeatDirName, jobGid)
@@ -253,13 +265,15 @@ func otherJobRunning(root string, ownGid uint32, cfg overlaySweepConfig) bool {
 	return false
 }
 
-// liveHeartbeatGids returns gids with a fresh marker and removes markers of dead jobs.
-// It fails rather than guess: if the marker directory or any marker cannot be read, or
+// liveHeartbeatGids returns gids with a fresh marker. Stale markers are left alone: a job's
+// marker is created before its image is pulled, which can take longer than the stale limit,
+// and an interactive job mounts its marker as a file, which must still exist when the
+// container starts. Markers go with the overlay once the project is idle on the node (the
+// CSI driver removes it). It fails rather than guess: if the marker directory or any marker cannot be read, or
 // this job's own marker (created just before the sweep) is not visible as fresh, the
 // listing cannot be trusted and an error is returned.
 func liveHeartbeatGids(root string, ownGid uint32, cfg overlaySweepConfig, now time.Time) (map[uint32]bool, error) {
 	live := map[uint32]bool{}
-	var stale []string
 	dir := filepath.Join(root, overlayHeartbeatDirName)
 	items, err := os.ReadDir(dir)
 	if err != nil {
@@ -276,17 +290,10 @@ func liveHeartbeatGids(root string, ownGid uint32, cfg overlaySweepConfig, now t
 		}
 		if now.Sub(info.ModTime()) < cfg.HeartbeatStale {
 			live[uint32(gid)] = true
-			continue
 		}
-		stale = append(stale, item.Name())
 	}
 	if !live[ownGid] {
 		return nil, fmt.Errorf("own marker %s/%d is not visible as fresh", dir, ownGid)
-	}
-	if !cfg.DryRun {
-		for _, name := range stale {
-			_ = os.Remove(filepath.Join(dir, name))
-		}
 	}
 	return live, nil
 }

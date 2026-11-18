@@ -80,12 +80,14 @@ func TestSweepOverlay(t *testing.T) {
 
 		res := sweepOverlay(root, entries, ownGid, cfg, now)
 
-		for _, k := range []string{"unownedOld", "unownedFresh", "fsGroupOld", "deadFresh", "finishedFresh", "deadMarker"} {
+		for _, k := range []string{"unownedOld", "unownedFresh", "fsGroupOld", "deadFresh", "finishedFresh"} {
 			if exists(files[k]) {
 				t.Errorf("%s should have been deleted", k)
 			}
 		}
-		for _, k := range []string{"liveOld", "ownFresh", "refresh", "liveMarker"} {
+		// Stale markers stay: they may belong to a job still pulling its image, or be an
+		// interactive job's mounted marker. The CSI driver removes them with the overlay.
+		for _, k := range []string{"liveOld", "ownFresh", "refresh", "liveMarker", "deadMarker"} {
 			if !exists(files[k]) {
 				t.Errorf("%s should have been kept", k)
 			}
