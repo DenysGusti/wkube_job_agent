@@ -406,8 +406,15 @@ func cmdFinalize() {
 	services.FlushLogMasker()
 	projectSlug := services.GetProjectSlug()
 	if projectSlug != "" {
-		if err := services.RemotePushLog(services.JobLogPath, services.LogFileName, projectSlug); err != nil {
-			fmt.Fprintf(services.MultiLogWriter, "error uploading job log via xet: %v\n", err)
+		if destination, skipReason := services.JobLogDestination(services.LogFileName); skipReason != "" {
+			fmt.Fprintf(services.MultiLogWriter, "Job log not saved: %s.\n", skipReason)
+		} else {
+			if os.Getenv("interactive_socket") != "" {
+				fmt.Fprintf(services.MultiLogWriter, "Saving job log to %s/%s\n", projectSlug, destination)
+			}
+			if err := services.RemotePushLog(services.JobLogPath, destination, projectSlug); err != nil {
+				fmt.Fprintf(services.MultiLogWriter, "error uploading job log via xet: %v\n", err)
+			}
 		}
 	} else {
 		fmt.Fprintln(services.MultiLogWriter, "error uploading job log: project slug not found")

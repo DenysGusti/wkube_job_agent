@@ -824,11 +824,9 @@ func GetProjectSlug() string {
 	return ""
 }
 
+// RemotePushLog uploads source to destination, a path relative to the project root (see
+// JobLogDestination).
 func RemotePushLog(source, destination, projectSlug string) error {
-	jobID := os.Getenv("JOB_ID")
-	if jobID != "" {
-		destination = fmt.Sprintf("job-outputs/%s/%s", jobID, strings.TrimPrefix(destination, "/"))
-	}
 	destination = strings.TrimRight(destination, string(os.PathSeparator))
 
 	info, err := os.Stat(source)
