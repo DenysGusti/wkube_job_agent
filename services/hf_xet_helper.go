@@ -148,11 +148,11 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
     for f, h in handles:
         upload_info = h.result()
         file_size_val = pre_upload_info[f["local_path"]]
+        # No content_type: the server guesses it from the filename.
         registration_items.append({
             "filename": f"{project_slug}/{f['remote_path']}",
             "merkle_hash": upload_info.xet_info.hash,
             "file_size": file_size_val,
-            "content_type": "application/octet-stream"
         })
     
     current_token, _ = refresher.refresh()
