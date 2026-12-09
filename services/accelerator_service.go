@@ -19,7 +19,42 @@ var (
 	currentRefreshToken string
 	cachedAccessToken   string
 	cachedExpiresAt     time.Time
+
+	// refreshFailures counts consecutive transient failures (network errors, 5xx);
+	// no refresh request is sent before nextRefreshAttempt.
+	refreshFailures    int
+	nextRefreshAttempt time.Time
 )
+
+const maxRefreshBackoff = 5 * time.Minute
+
+// rejectedTokenRetry is the wait after the server rejects the refresh token (400/401/403).
+// Usually the token is dead (expired or already rotated), but the server also answers 401
+// on internal errors, so it is still retried, rarely, instead of never.
+const rejectedTokenRetry = 5 * time.Minute
+
+// tokenUnavailable returns the cached access token while it has not yet expired,
+// so a failed refresh does not break callers early; otherwise it returns err.
+func tokenUnavailable(now time.Time, err error) (string, int64, error) {
+	if cachedAccessToken != "" && now.Before(cachedExpiresAt) {
+		return cachedAccessToken, cachedExpiresAt.Unix(), nil
+	}
+	return "", 0, err
+}
+
+// recordRefreshFailure schedules the next allowed refresh attempt with exponential backoff.
+func recordRefreshFailure(now time.Time) time.Duration {
+	refreshFailures++
+	delay := maxRefreshBackoff
+	if refreshFailures <= 9 {
+		delay = time.Second << (refreshFailures - 1)
+		if delay > maxRefreshBackoff {
+			delay = maxRefreshBackoff
+		}
+	}
+	nextRefreshAttempt = now.Add(delay)
+	return delay
+}
 
 // GetAccessToken retrieves a valid access token. If no valid access token is cached,
 // it exchanges ACC_JOB_API_REFRESH_TOKEN (with token rotation) and caches it.
@@ -39,6 +74,10 @@ func GetAccessToken() (string, int64, error) {
 
 	if currentRefreshToken == "" {
 		return "", 0, fmt.Errorf("ACC_JOB_API_REFRESH_TOKEN environment variable is not set")
+	}
+
+	if now.Before(nextRefreshAttempt) {
+		return tokenUnavailable(now, fmt.Errorf("token refresh is backing off until %s after a failed attempt", nextRefreshAttempt.Format(time.RFC3339)))
 	}
 
 	gatewayServer := getenvWithDefault(
@@ -69,23 +108,35 @@ func GetAccessToken() (string, int64, error) {
 	// Use HTTPClientWithRetry since it handles connection errors/retries and is defined in config.go
 	resp, err := HTTPClientWithRetry.Do(req)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to send refresh token request: %w", err)
+		recordRefreshFailure(now)
+		return tokenUnavailable(now, fmt.Errorf("failed to send refresh token request: %w", err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
-		return "", 0, fmt.Errorf("refresh token request returned status %d: %s", resp.StatusCode, string(errBody))
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+			nextRefreshAttempt = now.Add(rejectedTokenRetry)
+		default:
+			recordRefreshFailure(now)
+		}
+		return tokenUnavailable(now, fmt.Errorf("refresh token request returned status %d: %s", resp.StatusCode, string(errBody)))
 	}
 
 	var respData RefreshResponse
 	if err := json.NewDecoder(resp.Body).Decode(&respData); err != nil {
-		return "", 0, fmt.Errorf("failed to decode refresh response: %w", err)
+		recordRefreshFailure(now)
+		return tokenUnavailable(now, fmt.Errorf("failed to decode refresh response: %w", err))
 	}
 
 	if respData.AccessToken == "" {
-		return "", 0, fmt.Errorf("refresh response did not contain access token")
+		recordRefreshFailure(now)
+		return tokenUnavailable(now, fmt.Errorf("refresh response did not contain access token"))
 	}
+
+	refreshFailures = 0
+	nextRefreshAttempt = time.Time{}
 
 	// Update the refresh token for the next rotation
 	currentRefreshToken = respData.RefreshToken

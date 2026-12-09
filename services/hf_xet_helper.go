@@ -23,6 +23,8 @@ class TokenRefresher:
     def __init__(self, cas_token, expires_at):
         self.cas_token = cas_token
         self.expires_at = expires_at
+        # After a failed refresh, do not ask again before this time.
+        self.retry_after = 0
         try:
             self.project_slug = cas_token.split("xet_session_prj_")[1].split("_")[0]
         except Exception:
@@ -36,6 +38,8 @@ class TokenRefresher:
 
         # Refresh if token has less than 5 minutes (300 seconds) remaining
         if time.time() < self.expires_at - 300:
+            return self.cas_token, self.expires_at
+        if time.time() < self.retry_after:
             return self.cas_token, self.expires_at
 
         try:
@@ -56,10 +60,13 @@ class TokenRefresher:
                 self.cas_token = f"xet_session_prj_{self.project_slug}_{access_token}"
                 print("Token successfully refreshed via Go IPC socket", file=sys.stderr)
             else:
+                self.retry_after = time.time() + 30
                 print(f"IPC token request failed: {resp.get('error')}", file=sys.stderr)
         except socket.timeout:
+            self.retry_after = time.time() + 30
             print("Token refresh timed out after 30s waiting for IPC server", file=sys.stderr)
         except Exception as e:
+            self.retry_after = time.time() + 30
             print(f"Token refresh failed in Python helper: {e}", file=sys.stderr)
 
         return self.cas_token, self.expires_at
