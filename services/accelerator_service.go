@@ -269,30 +269,71 @@ func SendWebhookEvent(eventType string, payload interface{}) error {
 		return fmt.Errorf("error marshaling webhook event JSON: %v", err)
 	}
 
+	_, err = sendWebhookEventOnce(HTTPClientWithRetry, jsonEventData)
+	return err
+}
+
+// sendWebhookEventOnce posts one webhook event. temporary reports a failure that may pass
+// on a later try: no access token yet, no connection, or a 5xx, 408 or 429 answer.
+func sendWebhookEventOnce(client *http.Client, jsonEventData []byte) (temporary bool, err error) {
 	endpoint := "/webhook-event/"
 
 	req, err := CreateRequest("POST", endpoint, jsonEventData)
 	if err != nil {
-		return fmt.Errorf("error creating HTTP request: %v", err)
+		return true, fmt.Errorf("error creating HTTP request: %v", err)
 	}
 
-	resp, err := HTTPClientWithRetry.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("error sending webhook HTTP request: %v", err)
+		return true, fmt.Errorf("error sending webhook HTTP request: %v", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		err := HandleHTTPError(resp)
-		return fmt.Errorf("POST %s returned non-OK status: %v", endpoint, err)
+		temporary := resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests
+		return temporary, fmt.Errorf("POST %s returned non-OK status: %v", endpoint, HandleHTTPError(resp))
 	}
 
-	return nil
+	return false, nil
 }
+
+// statusRetryWindow is how long a status update keeps being retried while the backend is
+// unreachable or failing (restarting after a crash, a deploy). Without it a job's final
+// status (DONE, ERROR) is lost and the job looks stuck.
+const statusRetryWindow = 10 * time.Minute
+
+// statusRetryWaits are the waits between status update attempts; the last one repeats.
+var statusRetryWaits = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute}
 
 func UpdateJobStatus(newStatus string) error {
 	payload := StatusEventDataType{NewStatus: newStatus}
-	return SendWebhookEvent("STATUS_UPDATE", payload)
+	jsonEventData, err := json.Marshal(map[string]interface{}{"type": "STATUS_UPDATE", "data": payload})
+	if err != nil {
+		return fmt.Errorf("error marshaling webhook event JSON: %v", err)
+	}
+
+	start := retryNow()
+	for i := 0; ; i++ {
+		// HTTPClient, not HTTPClientWithRetry: the retries are here, each with a fresh request.
+		temporary, err := sendWebhookEventOnce(HTTPClient, jsonEventData)
+		if err == nil {
+			if i > 0 {
+				fmt.Fprintf(MultiLogWriter, "Status %s sent on attempt %d\n", newStatus, i+1)
+			}
+			return nil
+		}
+		if !temporary {
+			return err
+		}
+		wait := statusRetryWaits[min(i, len(statusRetryWaits)-1)]
+		if retryNow().Sub(start)+wait > statusRetryWindow {
+			return fmt.Errorf("%w (gave up after %d attempts)", err, i+1)
+		}
+		fmt.Fprintf(MultiLogWriter, "Status %s: attempt %d failed: %v; retrying in %s\n", newStatus, i+1, err, wait)
+		if retryWait(RootCtx, wait) != nil {
+			return err
+		}
+	}
 }
 
 func ReportNodeName() error {

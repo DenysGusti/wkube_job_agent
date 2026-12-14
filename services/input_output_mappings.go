@@ -210,41 +210,14 @@ func remotePush(source, destination string) error {
 		return nil
 	}
 
-	filesJSON, err := json.Marshal(uploadList)
-	if err != nil {
-		return err
-	}
-
 	projectSlug := GetProjectSlug()
 	if projectSlug == "" {
 		projectSlug = strings.Split(uploadList[0].RemotePath, "/")[0]
 	}
-	gatewayServer := getenvWithDefault("ACC_JOB_GATEWAY_SERVER", "https://accelerator.iiasa.ac.at")
-	casEndpoint := strings.TrimRight(gatewayServer, "/") + "/api/xet-cas"
-	accessToken, expiresAt, err := GetAccessToken()
-	if err != nil {
-		return fmt.Errorf("failed to retrieve access token: %w", err)
+	if err := uploadFiles("output files", projectSlug, uploadList); err != nil {
+		fmt.Fprintf(MultiLogWriter, "NOT SAVED: %d output file(s) from %s could not be uploaded to %s.\n", len(uploadList), source, destination)
+		return err
 	}
-	casToken := fmt.Sprintf("xet_session_prj_%s_%s", projectSlug, accessToken)
-	registerUrl := strings.TrimRight(gatewayServer, "/") + "/api/xet-cas/v1/cas/bulk-register"
-
-	args := []string{
-		"upload",
-		projectSlug,
-		casEndpoint,
-		casToken,
-		fmt.Sprintf("%d", expiresAt),
-		registerUrl,
-		"-",
-	}
-
-	fmt.Fprintf(MultiLogWriter, "Uploading %d files via hf_xet...\n", len(uploadList))
-	ctx, cancel := context.WithTimeout(RootCtx, 30*time.Minute)
-	defer cancel()
-	if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON)); err != nil {
-		return fmt.Errorf("hf_xet upload failed: %w", err)
-	}
-
 	return nil
 }
 
@@ -871,37 +844,8 @@ func RemotePushLog(source, destination, projectSlug string) error {
 		return nil
 	}
 
-	filesJSON, err := json.Marshal(uploadList)
-	if err != nil {
-		return err
-	}
-
-	gatewayServer := getenvWithDefault("ACC_JOB_GATEWAY_SERVER", "https://accelerator.iiasa.ac.at")
-	casEndpoint := strings.TrimRight(gatewayServer, "/") + "/api/xet-cas"
-	accessToken, expiresAt, err := GetAccessToken()
-	if err != nil {
-		return fmt.Errorf("failed to retrieve access token: %w", err)
-	}
-	casToken := fmt.Sprintf("xet_session_prj_%s_%s", projectSlug, accessToken)
-	registerUrl := strings.TrimRight(gatewayServer, "/") + "/api/xet-cas/v1/cas/bulk-register"
-
-	args := []string{
-		"upload",
-		projectSlug,
-		casEndpoint,
-		casToken,
-		fmt.Sprintf("%d", expiresAt),
-		registerUrl,
-		"-",
-	}
-
-
-
-	fmt.Fprintf(MultiLogWriter, "Uploading %d log files via hf_xet...\n", len(uploadList))
-	ctx, cancel := context.WithTimeout(RootCtx, 30*time.Minute)
-	defer cancel()
-	if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON)); err != nil {
-		return fmt.Errorf("hf_xet log upload failed: %w", err)
+	if err := uploadFiles("log files", projectSlug, uploadList); err != nil {
+		return fmt.Errorf("log upload failed: %w", err)
 	}
 
 	return nil
@@ -1068,41 +1012,17 @@ func UploadWdrvFilesCreatedByJobGid() error {
 		return nil
 	}
 
-	// The job's overlay files have no value once the job is done, so remove them
-	// whether or not the upload below succeeds.
-	defer deleteWdrvFiles(uploadList)
-
-	filesJSON, err := json.Marshal(uploadList)
-	if err != nil {
+	// Upload while the overlay heartbeat still runs (it stops after this function), so other
+	// jobs' sweeps leave these files alone during retries.
+	if err := uploadFiles("files created by the job in /mnt/wdrv", projectSlug, uploadList); err != nil {
+		// Not deleted: the overlay copy is the only one. The next job's overlay sweep on
+		// this node removes it, as for any job that ended without uploading.
+		fmt.Fprintf(MultiLogWriter, "NOT SAVED: %d file(s) the job wrote to /mnt/wdrv could not be uploaded; they were left in this node's overlay.\n", len(uploadList))
 		return err
 	}
 
-	gatewayServer := getenvWithDefault("ACC_JOB_GATEWAY_SERVER", "https://accelerator.iiasa.ac.at")
-	casEndpoint := strings.TrimRight(gatewayServer, "/") + "/api/xet-cas"
-	accessToken, expiresAt, err := GetAccessToken()
-	if err != nil {
-		return fmt.Errorf("failed to retrieve access token: %w", err)
-	}
-	casToken := fmt.Sprintf("xet_session_prj_%s_%s", projectSlug, accessToken)
-	registerUrl := strings.TrimRight(gatewayServer, "/") + "/api/xet-cas/v1/cas/bulk-register"
-
-	args := []string{
-		"upload",
-		projectSlug,
-		casEndpoint,
-		casToken,
-		fmt.Sprintf("%d", expiresAt),
-		registerUrl,
-		"-",
-	}
-
-	fmt.Fprintf(MultiLogWriter, "Uploading %d files created by JOB_GID from /mnt/wdrv via hf_xet...\n", len(uploadList))
-	ctx, cancel := context.WithTimeout(RootCtx, 30*time.Minute)
-	defer cancel()
-	if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON)); err != nil {
-		return fmt.Errorf("hf_xet upload failed: %w", err)
-	}
-
+	// Uploaded: the overlay copies have no value once the job is done.
+	deleteWdrvFiles(uploadList)
 	return nil
 }
 

@@ -18,6 +18,12 @@ import urllib.request
 import urllib.error
 import time
 import os
+import re
+
+# Exit codes the agent reads (helperPermanentExitCode in Go): a temporary failure is retried,
+# a permanent one is not (a retry would send the same rejected request).
+EXIT_TEMPORARY = 1
+EXIT_PERMANENT = 3
 
 class TokenRefresher:
     def __init__(self, cas_token, expires_at):
@@ -120,7 +126,12 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
     # to match the bytes that will be read by upload_files. Computing it after
     # upload (or relying on hf_xet's upload_info) can cause a race or FUSE stat
     # caching bugs when the file is modified in hf-mount.
-    pre_upload_info = {f["local_path"]: compute_size(f["local_path"]) for f in files_list}
+    try:
+        pre_upload_info = {f["local_path"]: compute_size(f["local_path"]) for f in files_list}
+    except OSError as e:
+        # A local file problem: retrying does not bring the file back.
+        print(f"UPLOAD_FAILED (local file): {e}", file=sys.stderr)
+        sys.exit(EXIT_PERMANENT)
 
     refresher = TokenRefresher(cas_token, expires_at)
     current_token, current_expiry = refresher.refresh()
@@ -141,6 +152,7 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
             for f in files_list:
                 h = commit.start_upload_file(f["local_path"])
                 handles.append((f, h))
+        upload_infos = [(f, h.result()) for f, h in handles]
     except Exception as e:
         text = str(e)
         if "400" in text and "/shards" in text:
@@ -148,12 +160,24 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
             # data that was cleaned up on the server; see HF_XET_CACHE in the job logs.
             print(f"SHARD_REJECTED: {text}", file=sys.stderr)
             print("SHARD_REJECTED: clear this node's Xet cache (HF_XET_CACHE folder), then rerun the job.", file=sys.stderr)
-            sys.exit(1)
-        raise
-        
+            sys.exit(EXIT_PERMANENT)
+        auth_error = getattr(hf_xet, "XetAuthenticationError", None)
+        if auth_error is not None and isinstance(e, auth_error):
+            print(f"UPLOAD_FAILED (not authorized): {text}", file=sys.stderr)
+            sys.exit(EXIT_PERMANENT)
+        # hf_xet reports HTTP errors as text, e.g. "HTTP status client error (413 Request
+        # Entity Too Large)". A 4xx other than 408/429 is the server refusing this upload
+        # (read-only job, upload limit): a retry gets the same answer.
+        refused = re.search(r"HTTP status client error \((\d{3})", text)
+        if refused and refused.group(1) not in ("408", "429"):
+            print(f"UPLOAD_FAILED (refused by the server, HTTP {refused.group(1)}): {text}", file=sys.stderr)
+            sys.exit(EXIT_PERMANENT)
+        # Anything else (server unreachable or restarting, 5xx, network): the agent retries.
+        print(f"UPLOAD_FAILED: {text}", file=sys.stderr)
+        sys.exit(EXIT_TEMPORARY)
+
     registration_items = []
-    for f, h in handles:
-        upload_info = h.result()
+    for f, upload_info in upload_infos:
         file_size_val = pre_upload_info[f["local_path"]]
         # No content_type: the server guesses it from the filename.
         registration_items.append({
@@ -161,7 +185,7 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
             "merkle_hash": upload_info.xet_info.hash,
             "file_size": file_size_val,
         })
-    
+
     current_token, _ = refresher.refresh()
     payload = json.dumps({"items": registration_items}).encode("utf-8")
     req = urllib.request.Request(
@@ -174,17 +198,20 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
         },
         method="POST"
     )
-    
+
     try:
         with urllib.request.urlopen(req) as resp:
             body = resp.read().decode("utf-8")
             print(f"REGISTER_SUCCESS: {body}")
     except urllib.error.HTTPError as e:
         print(f"REGISTER_FAILED: {e.code} - {e.read().decode('utf-8')}", file=sys.stderr)
-        sys.exit(1)
+        # 4xx other than 408/429 is the request itself (path, permissions, limits): a retry
+        # sends the same request. 5xx, 408 and 429 may pass later.
+        temporary = e.code >= 500 or e.code in (408, 429)
+        sys.exit(EXIT_TEMPORARY if temporary else EXIT_PERMANENT)
     except Exception as e:
         print(f"REGISTER_FAILED: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_TEMPORARY)
 
 def main():
     if len(sys.argv) < 2:
