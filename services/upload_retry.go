@@ -107,6 +107,9 @@ func uploadFiles(what, projectSlug string, uploadList []uploadFileInfo) error {
 	registerUrl := gatewayServer + "/api/xet-cas/v1/cas/bulk-register"
 
 	fmt.Fprintf(MultiLogWriter, "Uploading %d %s via hf_xet...\n", len(uploadList), what)
+	key := issueXetRefreshKey(projectSlug)
+	defer revokeXetRefreshKey(key)
+	extraEnv, timeout := helperRunEnvAndTimeout(key)
 	return retryUpload(RootCtx, what, func() error {
 		accessToken, expiresAt, err := GetAccessToken()
 		if err != nil {
@@ -121,9 +124,9 @@ func uploadFiles(what, projectSlug string, uploadList []uploadFileInfo) error {
 			registerUrl,
 			"-",
 		}
-		ctx, cancel := context.WithTimeout(RootCtx, 30*time.Minute)
+		ctx, cancel := context.WithTimeout(RootCtx, timeout)
 		defer cancel()
-		if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON)); err != nil {
+		if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON), extraEnv...); err != nil {
 			return fmt.Errorf("hf_xet upload failed: %w", err)
 		}
 		return nil

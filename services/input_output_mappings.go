@@ -144,9 +144,12 @@ func remoteCopy(source, destination string) error {
 	}
 
 	fmt.Fprintf(MultiLogWriter, "Downloading %d files via hf_xet...\n", len(downloadList))
-	ctx, cancel := context.WithTimeout(RootCtx, 30*time.Minute)
+	key := issueXetRefreshKey(projectSlug)
+	defer revokeXetRefreshKey(key)
+	extraEnv, timeout := helperRunEnvAndTimeout(key)
+	ctx, cancel := context.WithTimeout(RootCtx, timeout)
 	defer cancel()
-	if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON)); err != nil {
+	if err := RunHelperCommandWithStdin(ctx, args, string(filesJSON), extraEnv...); err != nil {
 		return fmt.Errorf("hf_xet download failed: %w", err)
 	}
 

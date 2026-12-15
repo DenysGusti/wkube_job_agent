@@ -100,7 +100,9 @@ def do_download(endpoint, cas_token, expires_at, files_json):
             print(f"Download progress: {downloaded_bytes} bytes", file=sys.stderr)
             
     refresh_url = endpoint.split("/api/")[0] + "/api/v1/oauth/device/cas-token/"
-    refresh_headers = {"Authorization": f"Bearer {current_token}"}
+    # The Xet refresh key lets hf_xet refresh for the whole transfer; without one, this run's
+    # own token allows one refresh (about an hour).
+    refresh_headers = {"Authorization": f"Bearer {os.environ.get('XET_REFRESH_KEY') or current_token}"}
 
     session = hf_xet.XetSession()
     with session.new_file_download_group(
@@ -137,7 +139,9 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
     current_token, current_expiry = refresher.refresh()
 
     refresh_url = endpoint.split("/api/")[0] + "/api/v1/oauth/device/cas-token/"
-    refresh_headers = {"Authorization": f"Bearer {current_token}"}
+    # The Xet refresh key lets hf_xet refresh for the whole transfer; without one, this run's
+    # own token allows one refresh (about an hour).
+    refresh_headers = {"Authorization": f"Bearer {os.environ.get('XET_REFRESH_KEY') or current_token}"}
 
     session = hf_xet.XetSession()
     try:
@@ -308,8 +312,9 @@ func RunHelperCommand(ctx context.Context, args []string) error {
 	return cmd.Run()
 }
 
-// RunHelperCommandWithStdin executes the hf_xet helper python subcommand, passing stdinData to its stdin.
-func RunHelperCommandWithStdin(ctx context.Context, args []string, stdinData string) error {
+// RunHelperCommandWithStdin executes the hf_xet helper python subcommand, passing stdinData to its
+// stdin and extraEnv ("NAME=value") to its environment.
+func RunHelperCommandWithStdin(ctx context.Context, args []string, stdinData string, extraEnv ...string) error {
 	if err := WriteHelperScript(); err != nil {
 		return err
 	}
@@ -332,7 +337,7 @@ func RunHelperCommandWithStdin(ctx context.Context, args []string, stdinData str
 	cmd.Stdout = MultiLogWriter
 	cmd.Stderr = MultiLogWriter
 	cmd.Stdin = strings.NewReader(stdinData)
-	cmd.Env = append(os.Environ(), helperEnv...)
+	cmd.Env = append(append(os.Environ(), helperEnv...), extraEnv...)
 
 	return cmd.Run()
 }
