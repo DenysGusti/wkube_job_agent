@@ -120,6 +120,33 @@ def do_download(endpoint, cas_token, expires_at, files_json):
             
     print("DOWNLOAD_SUCCESS")
 
+def report_skipped(body):
+    """Name the files the server would not register.
+
+    A job can add files to its project but cannot overwrite ones it did not write
+    (the project is read-only under /mnt/wdrv; only the overlay is writable). The
+    server skips such a filename instead of failing the batch and returns it with a
+    null id, so the job still saves everything else and the log says what was lost.
+    """
+    try:
+        entries = json.loads(body)
+    except Exception:
+        return
+    if not isinstance(entries, list):
+        return
+    skipped = [e for e in entries if isinstance(e, dict) and e.get("skipped")]
+    for entry in skipped:
+        print(
+            f"NOT SAVED: {entry.get('filename')} \u2014 {entry.get('skipped')}",
+            file=sys.stderr,
+        )
+    if skipped:
+        print(
+            f"NOT SAVED: {len(skipped)} file(s) were not written to the project. "
+            "Write job results to a new path instead of replacing an existing project file.",
+            file=sys.stderr,
+        )
+
 def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files_json):
     import hf_xet
     files_list = json.loads(files_json)
@@ -207,6 +234,7 @@ def do_upload(project_slug, endpoint, cas_token, expires_at, register_url, files
         with urllib.request.urlopen(req) as resp:
             body = resp.read().decode("utf-8")
             print(f"REGISTER_SUCCESS: {body}")
+            report_skipped(body)
     except urllib.error.HTTPError as e:
         print(f"REGISTER_FAILED: {e.code} - {e.read().decode('utf-8')}", file=sys.stderr)
         # 4xx other than 408/429 is the request itself (path, permissions, limits): a retry

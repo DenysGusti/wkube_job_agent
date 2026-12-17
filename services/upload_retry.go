@@ -104,7 +104,10 @@ func uploadFiles(what, projectSlug string, uploadList []uploadFileInfo) error {
 	}
 	gatewayServer := strings.TrimRight(getenvWithDefault("ACC_JOB_GATEWAY_SERVER", "https://accelerator.iiasa.ac.at"), "/")
 	casEndpoint := gatewayServer + "/api/xet-cas"
-	registerUrl := gatewayServer + "/api/xet-cas/v1/cas/bulk-register"
+	// Create-only: a job may add files to its project but not overwrite ones it was given.
+	// A file that already exists is skipped and named in the reply, not replaced; the rest
+	// of the batch registers. See bulk_register_xet_objects_create_only in the API.
+	registerUrl := gatewayServer + "/api/xet-cas/v1/cas/bulk-register-create-only"
 
 	fmt.Fprintf(MultiLogWriter, "Uploading %d %s via hf_xet...\n", len(uploadList), what)
 	key := issueXetRefreshKey(projectSlug)
